@@ -7,8 +7,7 @@ from dataclasses import dataclass, field
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urljoin
-from urllib.request import Request, urlopen
-
+from playwright.sync_api import sync_playwright
 
 BASE_URL = "https://talents.esi.dz/scolar/pfe_list"
 FIELD_NAMES = [
@@ -25,7 +24,6 @@ FIELD_NAMES = [
     "source_page",
 ]
 
-
 @dataclass
 class Cell:
     text_parts: list[str] = field(default_factory=list)
@@ -35,7 +33,6 @@ class Cell:
     @property
     def text(self) -> str:
         return " ".join(unescape("".join(self.text_parts)).split())
-
 
 class TableParser(HTMLParser):
     def __init__(self):
@@ -86,35 +83,13 @@ class TableParser(HTMLParser):
         elif tag == "table" and self.in_table:
             self.in_table -= 1
 
-
-def fetch_html(url: str, timeout: int, retries: int = 3) -> str:
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
-    }
-    last_error = None
-    for attempt in range(1, retries + 1):
-        try:
-            request = Request(url, headers=headers)
-            with urlopen(request, timeout=timeout) as response:
-                return response.read().decode("utf-8", errors="replace")
-        except Exception as exc:
-            last_error = exc
-            if attempt < retries:
-                time.sleep(attempt)
-    raise RuntimeError(f"Unable to fetch {url}: {last_error}")
-
-
 def decode_cfemail(encoded: str) -> str:
     key = int(encoded[:2], 16)
     return "".join(chr(int(encoded[i : i + 2], 16) ^ key) for i in range(2, len(encoded), 2))
 
-
 def max_page_number(html: str) -> int:
     pages = [int(value) for value in re.findall(r"[?&]page=(\d+)", html)]
     return max(pages, default=1)
-
 
 def parse_rows(html: str, page_url: str) -> list[dict[str, str]]:
     parser = TableParser()
@@ -157,50 +132,89 @@ def parse_rows(html: str, page_url: str) -> list[dict[str, str]]:
         )
     return parsed
 
-
-def scrape(base_url: str, max_pages: int | None, delay: float, timeout: int) -> list[dict[str, str]]:
-    first_url = f"{base_url}?page=1"
-    first_html = fetch_html(first_url, timeout=timeout)
-    discovered_pages = max_page_number(first_html)
-    total_pages = min(max_pages, discovered_pages) if max_pages else discovered_pages
-    all_rows = parse_rows(first_html, first_url)
-    seen_ids = {row["id"] for row in all_rows}
-    print(f"page 1/{total_pages}: {len(all_rows)} rows", file=sys.stderr)
-
-    for page in range(2, total_pages + 1):
-        time.sleep(delay)
-        page_url = f"{base_url}?page={page}"
-        html = fetch_html(page_url, timeout=timeout)
-        rows = parse_rows(html, page_url)
-        new_rows = [row for row in rows if row["id"] not in seen_ids]
-        for row in new_rows:
-            seen_ids.add(row["id"])
-        all_rows.extend(new_rows)
-        print(f"page {page}/{total_pages}: {len(new_rows)} rows", file=sys.stderr)
-    return all_rows
-
-
 def write_csv(rows: list[dict[str, str]], output_path: str) -> None:
     with open(output_path, "w", newline="", encoding="utf-8-sig") as file:
         writer = csv.DictWriter(file, fieldnames=FIELD_NAMES)
         writer.writeheader()
         writer.writerows(rows)
 
-
 def main() -> int:
     arg_parser = argparse.ArgumentParser(description="Scrape public PFE list from talents.esi.dz to CSV")
     arg_parser.add_argument("--output", default="pfes.csv")
     arg_parser.add_argument("--base-url", default=BASE_URL)
     arg_parser.add_argument("--max-pages", type=int)
-    arg_parser.add_argument("--delay", type=float, default=0.25)
-    arg_parser.add_argument("--timeout", type=int, default=30)
+    arg_parser.add_argument("--delay", type=float, default=1.0)
+    arg_parser.add_argument("--timeout", type=int, default=30000)
+    arg_parser.add_argument("--username", help="Username for authentication")
+    arg_parser.add_argument("--password", help="Password for authentication")
     args = arg_parser.parse_args()
 
-    rows = scrape(args.base_url.rstrip("/"), args.max_pages, args.delay, args.timeout)
-    write_csv(rows, args.output)
-    print(f"Wrote {len(rows)} rows to {args.output}")
-    return 0
+    base_url_cleaned = args.base_url.rstrip("/")
+    domain_base = base_url_cleaned.split("/scolar")[0]
+    
+    if not (args.username and args.password):
+        print("Error: Both --username and --password are required for authentication.", file=sys.stderr)
+        return 1
 
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        page = context.new_page()
+
+        login_url = urljoin(domain_base, "/accounts/login/")
+        print(f"Logging in to {login_url}...", file=sys.stderr)
+        page.goto(login_url)
+        page.fill('input[name="username"]', args.username)
+        page.fill('input[name="password"]', args.password)
+        page.click('input[type="submit"], button[type="submit"]')
+        
+        # Wait for either dashboard or failure
+        page.wait_for_load_state('networkidle')
+        if 'accounts/login' in page.url or page.locator('.errorlist').count() > 0:
+            print("Login failed!", file=sys.stderr)
+            browser.close()
+            return 1
+        
+        print("Login successful!", file=sys.stderr)
+        
+        all_rows = []
+        seen_ids = set()
+        
+        first_url = f"{base_url_cleaned}?page=1"
+        page.goto(first_url)
+        page.wait_for_load_state('networkidle')
+        first_html = page.content()
+        
+        discovered_pages = max_page_number(first_html)
+        total_pages = min(args.max_pages, discovered_pages) if args.max_pages else discovered_pages
+        
+        rows = parse_rows(first_html, first_url)
+        for row in rows:
+            if row["id"] not in seen_ids:
+                seen_ids.add(row["id"])
+                all_rows.append(row)
+                
+        print(f"page 1/{total_pages}: {len(rows)} rows", file=sys.stderr)
+
+        for p_num in range(2, total_pages + 1):
+            time.sleep(args.delay)
+            page_url = f"{base_url_cleaned}?page={p_num}"
+            page.goto(page_url)
+            page.wait_for_load_state('networkidle')
+            html = page.content()
+            
+            rows = parse_rows(html, page_url)
+            new_rows = [row for row in rows if row["id"] not in seen_ids]
+            for row in new_rows:
+                seen_ids.add(row["id"])
+            all_rows.extend(new_rows)
+            print(f"page {p_num}/{total_pages}: {len(new_rows)} rows", file=sys.stderr)
+            
+        browser.close()
+
+    write_csv(all_rows, args.output)
+    print(f"Wrote {len(all_rows)} rows to {args.output}")
+    return 0
 
 if __name__ == "__main__":
     raise SystemExit(main())
